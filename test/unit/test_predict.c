@@ -3,6 +3,7 @@
  * stale ids, one that hangs, one that speaks version 1, a missing one; with
  * GLASSINE_PREDICT set, the real glassine-predict too (no base model: learned words). */
 #define _GNU_SOURCE
+#include <math.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,6 +49,26 @@ static void with_mode(const char *mode)
     memset(&got, 0, sizeof got);
 }
 
+static int rr_calls, rr_k;
+static bool rr_has;
+static int rr_order[PC_RERANK_MAX];
+static char rr_id[16];
+static void on_rerank(void *d, const char *id, int k, const int *order, int64_t now)
+{
+    rr_calls++;
+    rr_k = k;
+    rr_has = order != NULL;
+    snprintf(rr_id, sizeof rr_id, "%s", id);
+    for (int i = 0; order && i < k; i++) rr_order[i] = order[i];
+}
+
+static bool rerank3(struct pc *c)
+{
+    const char *t[3] = { "ab", "a\tb", "ac" };
+    double ink[3] = { -0.1, -1.0, -2.0 }, chr[3] = { -0.5, NAN, -0.7 };
+    return pc_rerank(c, "en", "normal", "en", "I say ", 6, 3, t, ink, chr, now_ms());
+}
+
 static bool predict(struct pc *c, const char *before, const char *word)
 {
     return pc_predict(c, "en", "normal", before, strlen(before), word, strlen(word), now_ms());
@@ -70,7 +91,7 @@ int main(int argc, char **argv)
     CHECK_INT("ok: three words", got.n, 3);
     CHECK_STR("ok: the best first", got.word[0], "hela");
     CHECK_STR("ok: its language (v2)", got.lang[0], "xx");
-    CHECK_INT("ok: contract version 2", c.version, 2);
+    CHECK_INT("ok: contract version 3", c.version, 3);
     CHECK("ok: answered within 300 ms (the fake starts in that time too)", got_ms - t0 < 300);
     /* only the newest request's answer counts */
     calls = 0;
@@ -170,6 +191,86 @@ int main(int argc, char **argv)
     CHECK("v1: words without languages", got.n == 3 && !strcmp(got.word[1], "xb") && !got.lang[0][0]);
     pc_stop(&c);
 
+    /* rerank: version 3; the order as the fake gives it (reversed), once; an older request's
+     * answer dropped; too late (RERANK_MS) none; a version 2 predictor: not sent */
+    with_mode("ok");
+    setenv("FAKE_RR", "ok", 1);
+    setenv("FAKE_RR_ORDER", "2,1,0", 1);
+    pc_init(&c, fake, on_words, NULL);
+    pc_on_rerank(&c, on_rerank);
+    rr_calls = 0;
+    CHECK("rerank: refused until the predictor said its version", !rerank3(&c));
+    predict(&c, "", "x");
+    run(&c, 300);
+    CHECK("rerank: sent with version 3", rerank3(&c));
+    run(&c, 100);
+    CHECK("rerank: answered once, with the order", rr_calls == 1 && rr_has && rr_k == 3 && rr_order[0] == 2 &&
+           rr_order[1] == 1 && rr_order[2] == 0);
+    CHECK("rerank: nothing awaited now", !c.rr_want[0] && pc_next_deadline(&c) < 0);
+    rr_calls = 0;
+    rerank3(&c);
+    rerank3(&c);
+    CHECK("rerank: a newer request replaces the older", c.rr_want[0] && strcmp(c.rr_want, "k0"));
+    run(&c, 100);
+    CHECK("rerank: only the newest answered", rr_calls == 1 && rr_has);
+    rr_calls = 0;
+    rerank3(&c);
+    pc_rerank_forget(&c);
+    run(&c, 100);
+    CHECK("rerank: forgotten: no callback", rr_calls == 0);
+    const char *one[1] = { "a" };
+    double z[1] = { 0 };
+    CHECK("rerank: more than 16 or none refused", !pc_rerank(&c, "en", "normal", NULL, "", 0, 0, one, z, NULL, now_ms()) &&
+                                                  !pc_rerank(&c, "en", "normal", NULL, "", 0, 17, one, z, NULL, now_ms()));
+    CHECK("rerank: a reading without scores or language is sent", pc_rerank(&c, "en", "normal", NULL, "", 0, 1, one, z, NULL, now_ms()));
+    run(&c, 100);
+    pc_stop(&c);
+    /* slow: RERANK_MS from the request, then none; the late answer is not used */
+    setenv("FAKE_RR", "slow", 1);
+    setenv("FAKE_RR_DELAY", "0.3", 1);
+    pc_init(&c, fake, on_words, NULL);
+    pc_on_rerank(&c, on_rerank);
+    predict(&c, "", "x");
+    run(&c, 300);
+    rr_calls = 0;
+    t0 = now_ms();
+    rerank3(&c);
+    int64_t dl = pc_next_deadline(&c);
+    CHECK("rerank: a deadline RERANK_MS after the request", dl >= t0 && dl - t0 <= RERANK_MS + 5);
+    run(&c, RERANK_MS + 40);
+    CHECK("rerank: too late: no order", rr_calls == 1 && !rr_has);
+    run(&c, 500);
+    CHECK("rerank: the late answer is not delivered", rr_calls == 1);
+    pc_stop(&c);
+    unsetenv("FAKE_RR_DELAY");
+    /* garbage answers: none to use, at once */
+    const char *bad[] = { "badperm", "wrongk", "nanmargin", "drop", "error", "onlywrongid" };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        setenv("FAKE_RR", bad[i], 1);
+        pc_init(&c, fake, on_words, NULL);
+        pc_on_rerank(&c, on_rerank);
+        predict(&c, "", "x");
+        run(&c, 300);
+        rr_calls = 0;
+        t0 = now_ms();
+        rerank3(&c);
+        run(&c, RERANK_MS + 60);
+        char name[80];
+        snprintf(name, sizeof name, "rerank %s: no order, once", bad[i]);
+        CHECK(name, rr_calls == 1 && !rr_has);
+        pc_stop(&c);
+    }
+    unsetenv("FAKE_RR");
+    unsetenv("FAKE_RR_ORDER");
+    /* a predictor of version 2 or 1 */
+    with_mode("v2");
+    pc_init(&c, fake, on_words, NULL);
+    pc_on_rerank(&c, on_rerank);
+    predict(&c, "", "x");
+    run(&c, 300);
+    CHECK("rerank: version 2: not sent", c.version == 2 && !rerank3(&c));
+    pc_stop(&c);
+
     /* missing */
     char *missing[] = { "glassine-predict-not-there", NULL };
     pc_init(&c, missing, on_words, NULL);
@@ -190,7 +291,7 @@ int main(int argc, char **argv)
         pc_learn(&c, "en", "normal", "the ", 4, "glassine", 8, "", now_ms());
         predict(&c, "the ", "gla");
         run(&c, 500);
-        CHECK_INT("real predictor: contract version 2", c.version, 2);
+        CHECK("real predictor: contract version 2 or 3", c.version >= 2);
         CHECK("real predictor: a learned word is suggested", got.n >= 1 && !strcmp(got.word[0], "glassine"));
         CHECK_STR("real predictor: with its language", got.lang[0], "en");
         pc_remove(&c, "en", "glassine", now_ms());

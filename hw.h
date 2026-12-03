@@ -1,5 +1,5 @@
 /* glassine: the handwriting recognizer client. The recognizer is a child process speaking
- * the line contract of GlassineOS/handwriting docs/recognizer.md (version 1): requests on
+ * the line contract of GlassineOS/handwriting docs/recognizer.md (version 1; 1.16 adds `read ID S COUNT scores`, see osk.c): requests on
  * its stdin, replies on its stdout, one line each, fields separated by tabs, every request
  * answered by exactly one reply in order.
  *
@@ -32,7 +32,7 @@
 #define HW_BACKOFF_MAX_MS 30000
 #define HW_HEALTHY_MS 30000       /* ran that long: the next restart is quick again */
 #define HW_WAIT_MAX 64            /* requests in flight remembered (for the hang check) */
-#define HW_FIELDS 40              /* fields of a reply passed on (3 candidates need 13) */
+#define HW_FIELDS 72              /* fields of a reply passed on (16 readings with scores need 69) */
 
 struct hw {
     char **argv;                  /* the recognizer's command (argv[0] looked up in PATH) */

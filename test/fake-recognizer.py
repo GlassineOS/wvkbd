@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # A stand-in for glassine-handwriting (the line contract of GlassineOS/handwriting
-# docs/recognizer.md, version 1) that misbehaves on purpose. FAKE_MODE: ok, slow (each
+# docs/recognizer.md, version 1; `read ID S COUNT scores` of 1.16) that misbehaves on purpose. FAKE_MODE: ok, slow (each
 # read answered after FAKE_DELAY s), crash (exits 3 at the first read), idle (exits 0
 # after FAKE_IDLE s without a request, as the real one does after 300 s), stale (a read
 # is also answered with an older id first), garbage (lines no client can use), hang
@@ -13,6 +13,11 @@
 # points with the middle one highest a caret (before the character after the strokes left
 # of it). FAKE_TEXTS ("1=apple,2=banana"): the reading for that many strokes instead of
 # w<count>.
+#
+# Scores (1.16): `read ID S COUNT scores` answers COUNT readings (3: w<n>, a<n>, b<n>, then
+# c<n>..g<n>) as TEXT SCORE ALIGN CHAR and the line's LANG ("en") last. FAKE_SCORES: ok, old
+# (a recognizer older than 1.16: error bad-line), nan (one score is nan), wrongk (K says one
+# more than there are), nochar (every CHAR is -).
 #
 # Units: the shapes are judged in em, so ink in device units (begin with device or
 # device:PER_MM) is scaled by the session's area: its LINE is 5/3 em, as on the keyboard's
@@ -163,7 +168,19 @@ while True:
         else:
             c = len(sessions[s])
             align = ";".join(str(k) for k in sorted(sessions[s]))
-            say("read", rid, "text", "3", texts.get(str(c), "w%d" % c), "-0.1", align, "a%d" % c, "-1.0", align, "b%d" % c, "-2.0", align)
+            names = [texts.get(str(c), "w%d" % c), "a%d" % c, "b%d" % c] + [ch + "%d" % c for ch in "cdefg"]
+            if len(f) > 4 and f[4] == "scores":
+                sm = os.environ.get("FAKE_SCORES", "ok")
+                want = max(1, min(int(f[3]), len(names)))
+                if sm == "old":
+                    say("error", rid, "bad-line"); continue
+                row = []
+                for i, nm in enumerate(names[:want]):
+                    ink = "nan" if sm == "nan" and i == 1 else "%.1f" % (-0.1 - i)
+                    row += [nm, ink, align, "-" if sm == "nochar" else "%.2f" % (-0.5 - i / 10)]
+                say("read", rid, "text", str(want + (1 if sm == "wrongk" else 0)), *row, "en")
+            else:
+                say("read", rid, "text", "3", names[0], "-0.1", align, names[1], "-1.0", align, names[2], "-2.0", align)
     elif verb == "remove":
         s = f[2]
         gone = 0

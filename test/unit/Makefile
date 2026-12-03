@@ -5,7 +5,7 @@ B = build
 CFLAGS = -std=gnu99 -Wall -Wextra -Wno-unused-parameter -g -O1 -I$(TOP)
 CORE = $(TOP)/im.c $(TOP)/predict.c $(TOP)/strip.c $(TOP)/osk.c $(TOP)/hw.c $(TOP)/paper.c $(TOP)/pen.c
 HDRS = $(wildcard $(TOP)/*.h)
-TESTS = test_core test_predict test_paper test_pen
+TESTS = test_core test_predict test_paper test_pen test_rerank
 
 check: $(addprefix $(B)/, $(TESTS))
 	@mkdir -p $(B)/tmp
