@@ -317,6 +317,11 @@ void pc_rerank_forget(struct pc *c)
     c->rr_want[0] = 0;
 }
 
+void pc_prepare(struct pc *c, int64_t now)
+{
+    start(c, now);
+}
+
 void pc_on_rerank(struct pc *c, void (*fn)(void *, const char *, int, const int *, int64_t))
 {
     c->on_rerank = fn;

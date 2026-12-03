@@ -1196,8 +1196,6 @@ static void apply_reading(struct osk *o, const int *order, int64_t now)
     }
 }
 
-static void got_rerank(void *d, const char *id, int k, const int *order, int64_t now);
-
 static void hw_got_line(void *d, char **f, int n, int64_t now)
 {
     struct osk *o = d;
@@ -1335,6 +1333,9 @@ bool osk_paper_open(struct osk *o, int64_t now)
     paper_reset(o);
     o->paper_up = true;
     session(o, now);                    /* the recognizer starts now: the first reading is quick */
+    /* the predictor too (a hello only), so it is known to rerank when the first reading comes;
+     * the keyboard may not be shown at all (a pen tap opens the paper by itself) */
+    if (o->rerank && want_predictor(o)) pc_prepare(&o->pc, now);
     set_view(o, OSK_VIEW_PAPER);
     return true;
 }

@@ -86,6 +86,9 @@ bool pc_rerank(struct pc *c, const char *langs, const char *field, const char *l
                const double *ink, const double *chr, int64_t now);
 /* forget the newest rerank request: its answer is not used, on_rerank is not called */
 void pc_rerank_forget(struct pc *c);
+/* start the predictor if it is not running (its hello says whether it can rerank), so its version
+ * is known by the time it is asked */
+void pc_prepare(struct pc *c, int64_t now);
 void pc_on_rerank(struct pc *c, void (*fn)(void *, const char *, int, const int *, int64_t));
 
 /* forget the newest predict request: its answer is not shown */
