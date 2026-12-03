@@ -32,14 +32,25 @@ wvkbd 0.21 (https://github.com/jjsullivan5196/wvkbd) plus these changes:
     $XDG_CONFIG_HOME/glassine/predict.conf: "suggestions = off" leaves the strip
     empty and sends nothing, "handwriting = off" hides the pen key and the
     paper, "handwriting_pause = MS" (200..5000, default 800) is the pause after
-    which the written text shows; read at each field focus.
+    which the written text shows, "rerank = off" shows the recognizer's own order
+    of the readings (default on; also off with "suggestions = off"); read at each
+    field focus.
   - handwriting (spec 006 FR-010..FR-013a), behind --handwriting: a writing
     paper laid over the app under the field's cursor (the input method's
     popup); the keyboard draws the ink itself and registers the paper as an
     ink area (pen brush) where the compositor has glassine-ink-v1. Each
     stroke goes to the recognizer at once; after a pause the reading is the
     field's pending text with two alternatives and a correction control above
-    the ink. Writing on commits it; a picked alternative or a correction
+    the ink. With a predictor of contract 3 and a recognizer of 1.16 the
+    readings are reranked: 8 readings with scores are read, the predictor's
+    `rerank` orders them, the row shows the best three by that order (the
+    recognizer's first reading always among them, the best as the pending text).
+    The predictor is never waited for beyond RERANK_MS (60 ms from the
+    recognizer's answer); a later answer, or one after anything changed, is not
+    used; without a predictor of 3, a recognizer of 1.16, or with rerank off, the
+    recognizer's order shows. A reading other than the recognizer's first
+    that is picked counts as a lesson ("picked"; the recognizer ranks it in its
+    own list). Writing on commits it; a picked alternative or a correction
     commits it as a lesson. A strike-through deletes the struck characters
     (on bare paper: the last word), a scratch-out discards the pending text,
     a caret inserts a space. The ink's size counts (a lone dot, comma or

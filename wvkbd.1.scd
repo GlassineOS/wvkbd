@@ -273,6 +273,16 @@ the correction control opens an edit field with the keys under the paper (the
 strip shows the readings, Enter or *Use* commits and teaches). A space follows
 committed text except in email and web address fields.
 
+With a predictor of contract version 3 and a recognizer of 1.16 or later, the
+readings are reranked by the language model: the recognizer is asked for 8
+readings with their scores, the predictor orders them, and the row shows the
+best three by that order (the recognizer's own first reading always among them),
+the best of them as the pending text. The predictor is never waited for beyond
+60 ms from the recognizer's answer (RERANK_MS); a later answer, or one for ink
+that has changed since, is not used. Without it the recognizer's order shows.
+Choosing a reading other than the recognizer's first teaches it as an
+alternative picked, whichever order the row shows.
+
 Gestures: a strike-through deletes the characters it covers (on bare paper, the
 last word before the cursor), a scratch-out discards the pending text, a caret
 inserts a space. The keys control commits the pending text and shows the keys;
@@ -291,6 +301,9 @@ _$XDG_CONFIG_HOME/glassine/predict.conf_ (or _~/.config/glassine/predict.conf_)
 	*suggestions = off* leaves the strip empty and sends nothing to the
 	predictor; *handwriting = off* hides the pen key and the paper (*off*,
 	*false* or *0*; anything else, or no line, is on);
+	*rerank = off* shows the recognizer's own order of the readings (same
+	values as above; default on; also off with *suggestions = off*, which
+	sends nothing to the predictor);
 	*handwriting_pause =* _milliseconds_ (200 to 5000, default 800) is the
 	pause after the last stroke before the written text shows. Read again at
 	each field focus and each show.

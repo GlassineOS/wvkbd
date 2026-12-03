@@ -83,6 +83,7 @@ struct osk {
     bool pen_on;                /* a handwriting hook was given */
     bool suggestions;           /* predict.conf: suggestions (off: empty strip, nothing sent) */
     bool handwriting;           /* predict.conf: handwriting (off: no pen key) */
+    bool rerank;                /* predict.conf: rerank (off: the recognizer's order) */
     const char *settings_path;  /* NULL: the default (see osk_read_settings) */
     bool visible;
     bool autoshift;
@@ -126,6 +127,19 @@ struct osk {
     int rate;                   /* the pen's report rate (points per second, from the ink; 0: not known) */
     int area_w, area_h;         /* the paper's size the session's area was sent for */
     char want_read[16];         /* the newest read ("": none waiting) */
+    bool want_read_scores;      /* ... asked with `scores` (8 readings with their scores) */
+    bool hw_noscores;           /* the recognizer refused `scores` (older than 1.16): not again */
+    /* the recognizer's readings of the ink, in ITS order (the first is its own best); the
+     * lessons name a reading by its text, and the recognizer ranks it in this same list */
+    struct {
+        int n;
+        char text[PC_RERANK_MAX][PAPER_TEXT_MAX];
+        double ink[PC_RERANK_MAX], chr[PC_RERANK_MAX];   /* chr NAN: none */
+        bool scored;            /* ink and chr are there (asked with scores, all finite) */
+        char lang[PC_LANG_MAX]; /* the language of the line ("": not known) */
+    } rl;
+    bool rr_wait;               /* a rerank answer is awaited (at most RERANK_MS) */
+    char rr_id[16];
     bool need_read;             /* a read is owed (the recognizer was away) */
     bool read_fresh;            /* the readings are for the ink as it is */
     int64_t pause_at;           /* the pause after the last stroke ends then (0: none) */

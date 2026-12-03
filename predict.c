@@ -1,6 +1,7 @@
 /* glassine: the word predictor client (see predict.h) */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -45,6 +46,17 @@ static void show_empty(struct pc *c)
     if (c->on_words) c->on_words(c->data, &w);
 }
 
+/* the rerank request is over: its answer (order NULL: none to use) */
+static void rr_done(struct pc *c, const int *order, int64_t now)
+{
+    if (!c->rr_want[0]) return;
+    char id[16];
+    int k = c->rr_k;
+    snprintf(id, sizeof id, "%s", c->rr_want);
+    c->rr_want[0] = 0;
+    if (c->on_rerank) c->on_rerank(c->data, id, k, order, now);
+}
+
 /* it exited, closed its end, or hangs: forget it, start it again later */
 static void dead(struct pc *c, int64_t now)
 {
@@ -65,6 +77,7 @@ static void dead(struct pc *c, int64_t now)
         c->want[0] = 0;
         show_empty(c);
     }
+    rr_done(c, NULL, now);
     reap();
 }
 
@@ -128,7 +141,7 @@ static bool start(struct pc *c, int64_t now)
     c->to = c->from = sv[0];
     c->restarts++;
     c->version = 0;
-    queue(c, "hello\tk0\t2\n", 11);
+    queue(c, "hello\tk0\t3\n", 11);
     return true;
 }
 
@@ -259,6 +272,87 @@ void pc_forget(struct pc *c)
     c->want[0] = 0;
 }
 
+static void num(struct line *l, double v)
+{
+    char b[40];
+    if (v != v || v > 1e30 || v < -1e30) snprintf(b, sizeof b, "-");
+    else snprintf(b, sizeof b, "%.6g", v);
+    field(l, b, strlen(b));
+}
+
+bool pc_rerank(struct pc *c, const char *langs, const char *fld, const char *linelang,
+               const char *before, size_t bl, int k, const char *const *text,
+               const double *ink, const double *chr, int64_t now)
+{
+    if (k < 1 || k > PC_RERANK_MAX) return false;
+    if (!start(c, now) || c->version < 3) return false;
+    struct line l = { .n = 0 };
+    char i[16];
+    id(c, i);
+    context(&before, &bl);
+    put(&l, "rerank");
+    field(&l, i, strlen(i));
+    field(&l, langs, strlen(langs));
+    field(&l, fld, strlen(fld));
+    field(&l, linelang && *linelang ? linelang : "-", linelang && *linelang ? strlen(linelang) : 1);
+    field(&l, before, bl);
+    char kb[8];
+    snprintf(kb, sizeof kb, "%d", k);
+    field(&l, kb, strlen(kb));
+    for (int j = 0; j < k; j++) {
+        field(&l, text[j], strlen(text[j]));
+        num(&l, ink[j]);
+        num(&l, chr ? chr[j] : NAN);
+    }
+    c->rr_want[0] = 0;                       /* a newer request replaces an older one */
+    if (!send_line(c, &l, now)) return false;
+    snprintf(c->rr_want, sizeof c->rr_want, "%s", i);
+    c->rr_ms = now;
+    c->rr_k = k;
+    return true;
+}
+
+void pc_rerank_forget(struct pc *c)
+{
+    c->rr_want[0] = 0;
+}
+
+void pc_prepare(struct pc *c, int64_t now)
+{
+    start(c, now);
+}
+
+void pc_on_rerank(struct pc *c, void (*fn)(void *, const char *, int, const int *, int64_t))
+{
+    c->on_rerank = fn;
+}
+
+/* ORDER: k comma-separated indices, a permutation of 0..k-1 */
+static bool parse_order(const char *s, int k, int *order)
+{
+    bool seen[PC_RERANK_MAX] = { false };
+    for (int j = 0; j < k; j++) {
+        char *e;
+        if (*s < '0' || *s > '9') return false;
+        long v = strtol(s, &e, 10);
+        if (v < 0 || v >= k || seen[v]) return false;
+        seen[v] = true;
+        order[j] = (int)v;
+        s = e;
+        if (j < k - 1) { if (*s != ',') return false; s++; }
+    }
+    return !*s;
+}
+
+/* a rerank reply: MARGIN is a finite float or - (a reply with anything else is garbage) */
+static bool margin_ok(const char *s)
+{
+    if (!strcmp(s, "-")) return true;
+    char *e;
+    double v = strtod(s, &e);
+    return e != s && !*e && v == v && v - v == 0;
+}
+
 /* a text field of a reply, unescaped in place; false: a bad escape */
 static bool unesc(char *s)
 {
@@ -290,7 +384,15 @@ void pc_line(struct pc *c, char *line, int64_t now)
     }
     if (n < 2) return;
     if (!strcmp(f[0], "hello")) {
-        if (n == 3 && !strcmp(f[1], "k0")) c->version = atoi(f[2]) >= 2 ? 2 : 1;
+        if (n == 3 && !strcmp(f[1], "k0")) { int v = atoi(f[2]); c->version = v >= 3 ? 3 : v >= 2 ? 2 : 1; }
+        return;
+    }
+    if (!strcmp(f[0], "rerank") || (c->rr_want[0] && !strcmp(f[1], c->rr_want) &&
+                                    (!strcmp(f[0], "drop") || !strcmp(f[0], "error")))) {
+        if (!c->rr_want[0] || strcmp(f[1], c->rr_want)) return;   /* an older request's */
+        int order[PC_RERANK_MAX];
+        bool ok = !strcmp(f[0], "rerank") && n == 4 && parse_order(f[2], c->rr_k, order) && margin_ok(f[3]);
+        rr_done(c, ok ? order : NULL, now);
         return;
     }
     if (!c->want[0] || strcmp(f[1], c->want)) return;     /* an older request's, or none */
@@ -354,12 +456,14 @@ int64_t pc_next_deadline(const struct pc *c)
 {
     int64_t d = -1;
     if (c->want[0]) d = c->want_ms + (c->shown_empty ? PC_HUNG_MS : PC_SLOW_MS);
+    if (c->rr_want[0] && (d < 0 || c->rr_ms + RERANK_MS < d)) d = c->rr_ms + RERANK_MS;
     return d;
 }
 
 void pc_tick(struct pc *c, int64_t now)
 {
     reap();
+    if (c->rr_want[0] && now - c->rr_ms >= RERANK_MS) rr_done(c, NULL, now);   /* too late: not used */
     if (!c->want[0]) return;
     if (now - c->want_ms >= PC_HUNG_MS) { dead(c, now); return; }
     if (now - c->want_ms >= PC_SLOW_MS && !c->shown_empty) {

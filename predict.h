@@ -1,6 +1,6 @@
 /* glassine: the word predictor client. The predictor is a child process speaking the
- * line contract of GlassineOS/shell docs/predictor.md (version 2; a version 1 answer
- * is understood too): requests on its stdin, replies on its stdout, one line each.
+ * line contract of GlassineOS/shell docs/predictor.md (version 3 asked; a version 2 or 1
+ * answer is understood too: no rerank then): requests on its stdin, replies on its stdout, one line each.
  *
  * Nothing here ever waits: pipes are non-blocking and polled by the keyboard's event
  * loop (pc_poll_fds, pc_handle), timeouts come back through pc_next_deadline/pc_tick.
@@ -22,6 +22,10 @@
 #define PC_LANG_MAX 32
 #define PC_SLOW_MS 400            /* no answer by then: the list is emptied */
 #define PC_HUNG_MS 5000           /* still none: the predictor is stopped and restarted */
+#ifndef RERANK_MS
+#define RERANK_MS 60              /* a rerank answer later than this (from the request) is not used */
+#endif
+#define PC_RERANK_MAX 16          /* readings of a rerank request */
 #define PC_BACKOFF_MS 500
 #define PC_BACKOFF_MAX_MS 30000
 #define PC_HEALTHY_MS 30000       /* ran that long: the next restart is quick again */
@@ -38,7 +42,7 @@ struct pc {
     char **argv;                  /* the predictor's command (argv[0] looked up in PATH) */
     pid_t pid;
     int to, from;                 /* our ends of its stdin and stdout; -1: closed */
-    int version;                  /* the contract version it answered (0: not yet) */
+    int version;                  /* the contract version it answered (0: not yet; 1..3) */
     char out[PC_OUT_MAX];
     size_t outlen;
     char in[PC_IN_MAX];
@@ -48,6 +52,12 @@ struct pc {
     char want[16];                /* the newest predict request's id ("": none waiting) */
     int64_t want_ms;              /* when it was sent */
     bool shown_empty;             /* the list was emptied for it (slow) */
+    char rr_want[16];             /* the newest rerank request's id ("": none waiting) */
+    int64_t rr_ms;                /* when it was sent */
+    int rr_k;                     /* its readings */
+    /* the answer: order = the K indices best first, or NULL when there is none to use
+     * (drop, error, garbage, too late, the predictor went away) */
+    void (*on_rerank)(void *data, const char *id, int k, const int *order, int64_t now);
     int64_t started_ms, restart_ms;
     int backoff_ms;
     int restarts;                 /* (tests) times it was started */
@@ -65,6 +75,22 @@ bool pc_predict(struct pc *c, const char *langs, const char *field, const char *
 bool pc_learn(struct pc *c, const char *langs, const char *field, const char *before,
               size_t before_len, const char *word, size_t word_len, const char *picked, int64_t now);
 bool pc_remove(struct pc *c, const char *langs, const char *word, int64_t now);
+/* rerank (contract version 3): the recognizer's readings k (1..PC_RERANK_MAX) of the ink
+ * with their ink scores and character-model scores (chr NULL or NAN: none), the language
+ * of the line (NULL: unknown). False when nothing was sent (no predictor, version < 3,
+ * too many or bad readings): the caller then uses the recognizer's order. The answer comes
+ * through on_rerank, once: the order, or NULL when it is not usable or after RERANK_MS.
+ * A request is replaced by a newer one (the older one's answer is dropped silently). */
+bool pc_rerank(struct pc *c, const char *langs, const char *field, const char *linelang,
+               const char *before, size_t before_len, int k, const char *const *text,
+               const double *ink, const double *chr, int64_t now);
+/* forget the newest rerank request: its answer is not used, on_rerank is not called */
+void pc_rerank_forget(struct pc *c);
+/* start the predictor if it is not running (its hello says whether it can rerank), so its version
+ * is known by the time it is asked */
+void pc_prepare(struct pc *c, int64_t now);
+void pc_on_rerank(struct pc *c, void (*fn)(void *, const char *, int, const int *, int64_t));
+
 /* forget the newest predict request: its answer is not shown */
 void pc_forget(struct pc *c);
 

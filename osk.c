@@ -20,6 +20,8 @@ static void pick_second(struct osk *o, int64_t now);
 static void release(struct osk *o, int64_t now, bool force);
 static void pick(struct osk *o, const char *word, const char *lang, int64_t now);
 
+static void got_rerank(void *d, const char *id, int k, const int *order, int64_t now);
+
 static void got_words(void *d, const struct pc_words *w)
 {
     struct osk *o = d;
@@ -34,10 +36,11 @@ void osk_init(struct osk *o, const struct osk_ops *ops, void *d, char **predicto
     o->d = d;
     imf_init(&o->f);
     pc_init(&o->pc, predictor, got_words, o);
+    pc_on_rerank(&o->pc, got_rerank);
     o->strip_on = strip;
     o->predict_on = strip && predictor && predictor[0];
     o->pen_on = pen;
-    o->suggestions = o->handwriting = true;
+    o->suggestions = o->handwriting = o->rerank = true;
     o->held = -1;
     hw_init(&o->hw, NULL, hw_got_line, hw_stopped, o);
     paper_init(&o->pp);
@@ -60,7 +63,7 @@ static bool conf_on(const char *v)
 void osk_read_settings(struct osk *o, const char *path)
 {
     char def[1024];
-    o->suggestions = o->handwriting = true;
+    o->suggestions = o->handwriting = o->rerank = true;
     o->pause_ms = PAPER_PAUSE_MS;
     if (!path) {
         const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
@@ -85,6 +88,7 @@ void osk_read_settings(struct osk *o, const char *path)
         *e = 0;
         if (!strcmp(k, "suggestions")) o->suggestions = conf_on(v);   /* the last line wins */
         else if (!strcmp(k, "handwriting")) o->handwriting = conf_on(v);
+        else if (!strcmp(k, "rerank")) o->rerank = conf_on(v);
         else if (!strcmp(k, "handwriting_pause")) {       /* ms, 200..5000 */
             int ms = atoi(v);
             o->pause_ms = ms < 200 ? PAPER_PAUSE_MS : ms > 5000 ? 5000 : ms;
@@ -747,8 +751,18 @@ static void preedit(struct osk *o, const char *t)
     if (o->f.active && o->ops->im_preedit) o->ops->im_preedit(o->d, 0, "", t);
 }
 
+/* the awaited rerank answer is no longer wanted (the person changed something): ignored */
+static void rr_cancel(struct osk *o)
+{
+    if (o->rr_wait) pc_rerank_forget(&o->pc);
+    o->rr_wait = false;
+    o->rr_id[0] = 0;
+}
+
 static void readings_clear(struct osk *o)
 {
+    rr_cancel(o);
+    memset(&o->rl, 0, sizeof o->rl);
     o->pp.ncand = 0;
     memset(o->pp.cand, 0, sizeof o->pp.cand);
     o->pp.pending = false;
@@ -854,18 +868,30 @@ static void session_end(struct osk *o, int64_t now)
 }
 
 /* read the ink (after each stroke; the newest read's answer is the one that counts) */
+/* the readings are reranked when the predictor can do it (contract 3, not off, a field it
+ * may hear of) and the recognizer gives scores (1.16): then 8 readings are read, else 3 */
+static bool rerank_possible(const struct osk *o)
+{
+    return o->rerank && want_predictor(o) && o->pc.version >= 3;
+}
+
 static void ask_read(struct osk *o, int64_t now)
 {
+    rr_cancel(o);
     o->read_fresh = false;
     o->want_read[0] = 0;
+    o->want_read_scores = false;
     if (!o->pp.ns) return;
+    bool sc = rerank_possible(o) && !o->hw_noscores;
     if (!session(o, now) ||
-        !hw_request(&o->hw, now, o->want_read, "read", o->sid, "3", (char *)NULL)) {
+        !(sc ? hw_request(&o->hw, now, o->want_read, "read", o->sid, "8", "scores", (char *)NULL)
+             : hw_request(&o->hw, now, o->want_read, "read", o->sid, "3", (char *)NULL))) {
         o->want_read[0] = 0;
         o->need_read = want_recognizer(o);      /* again when the recognizer is back */
         return;
     }
     o->need_read = false;
+    o->want_read_scores = sc;
 }
 
 /* strokes gone from the paper and the session, by the recognizer's numbers */
@@ -995,6 +1021,16 @@ static void commit_reading(struct osk *o, const char *text, const char *source, 
     paper_draw(o);
 }
 
+/* the lesson for a reading accepted from the chips: picked when it is a reading of the
+ * recognizer's list other than its first (an edited text is none: no lesson) */
+static const char *pick_source(const struct osk *o, const char *text)
+{
+    if (o->rl.n < 1 || !strcmp(text, o->rl.text[0])) return NULL;
+    for (int i = 1; i < o->rl.n; i++)
+        if (!strcmp(text, o->rl.text[i])) return "picked";
+    return NULL;
+}
+
 static void show_pending(struct osk *o)
 {
     if (!o->pp.ncand || !o->read_fresh || o->pp.drawing || !o->pp.cand[0][0]) return;
@@ -1116,64 +1152,26 @@ static void gesture(struct osk *o, char **f, int n, int64_t now)
     paper_draw(o);
 }
 
-static void hw_got_line(void *d, char **f, int n, int64_t now)
+/* the readings of rl as chips and pending text. The recognizer's order (order NULL): its
+ * first three. Reranked: the best three of that order, with the recognizer's first reading
+ * always among them (the third place if it would fall outside); the best by the new order
+ * is the first, the pending text. A reading shown is a text of the recognizer's list as it
+ * is, never a mixture of two. */
+static void apply_reading(struct osk *o, const int *order, int64_t now)
 {
-    struct osk *o = d;
-    const char *verb = f[0], *id = f[1];
-    if (!strcmp(verb, "stroke")) {
-        int i = n >= 4 && !strcmp(f[2], "ok") ? paper_find_id(&o->pp, id) : -1;
-        if (i >= 0) o->pp.s[i].num = atoi(f[3]);
-        return;
-    }
-    if (!strcmp(verb, "confirm")) {     /* a lesson kept: the note says so */
-        if (!o->confirm_id[0] || strcmp(id, o->confirm_id)) return;
-        o->confirm_id[0] = 0;
-        if (n >= 4 && !strcmp(f[2], "ok") && o->paper_up) {
-            snprintf(o->pp.note, sizeof o->pp.note, "%s", PAPER_NOTE_LEARNED);
-            o->paper_note_until = now + PAPER_NOTE_MS;
-            paper_draw(o);
+    int idx[PAPER_CANDS], c = 0, n = o->rl.n;
+    if (!order) {
+        for (int i = 0; i < n && c < PAPER_CANDS; i++) idx[c++] = i;
+    } else {
+        bool has0 = false;
+        for (int i = 0; i < n && c < PAPER_CANDS; i++) {
+            idx[c++] = order[i];
+            has0 |= order[i] == 0;
         }
-        return;
+        if (!has0 && c == PAPER_CANDS) idx[PAPER_CANDS - 1] = 0;
     }
-    if (!strcmp(verb, "error")) {
-        if (n >= 3 && !strcmp(f[2], "unknown-session")) o->session = false;
-        if (o->want_read[0] && !strcmp(id, o->want_read)) o->want_read[0] = 0;
-        if (o->confirm_id[0] && !strcmp(id, o->confirm_id)) o->confirm_id[0] = 0;
-        return;
-    }
-    if (!strcmp(verb, "begin")) {
-        if (n >= 3 && strcmp(f[2], "ok")) o->session = false;   /* private: nothing kept */
-        return;
-    }
-    if (strcmp(verb, "read") || !o->want_read[0] || strcmp(id, o->want_read)) return;  /* drop, older */
-    o->want_read[0] = 0;
-    if (n >= 8 && !strcmp(f[2], "gesture")) { gesture(o, f, n, now); return; }
-    if (n < 4 || strcmp(f[2], "text")) {   /* empty, or not a reply of this version */
-        o->pp.ncand = 0;
-        o->read_fresh = true;
-        return;
-    }
-    int k = atoi(f[3]);
-    if (k < 0 || n != 4 + 3 * k) return;
-    if (o->pp.pending && o->pp.ns > o->pp.pending_n) {
-        /* writing on after the reading showed: that reading commits, the new ink is read alone */
-        char t[PAPER_TEXT_MAX];
-        snprintf(t, sizeof t, "%s", o->pending_text);
-        commit_reading(o, t, NULL, now);
-        memset(t, 0, sizeof t);
-        return;
-    }
-    int c = 0;
-    char cand[PAPER_CANDS][PAPER_TEXT_MAX];
-    for (int i = 0; i < k && c < PAPER_CANDS; i++) {
-        char *t = f[4 + 3 * i];
-        if (!hw_unesc(t) || !*t || strlen(t) >= PAPER_TEXT_MAX) continue;
-        bool dup = false;
-        for (int j = 0; j < c; j++) dup |= !strcmp(cand[j], t);
-        if (!dup) snprintf(cand[c++], PAPER_TEXT_MAX, "%s", t);
-    }
-    memcpy(o->pp.cand, cand, sizeof cand);
-    memset(cand, 0, sizeof cand);
+    memset(o->pp.cand, 0, sizeof o->pp.cand);
+    for (int i = 0; i < c; i++) snprintf(o->pp.cand[i], PAPER_TEXT_MAX, "%s", o->rl.text[idx[i]]);
     o->pp.ncand = c;
     o->read_fresh = true;
     if (o->caret_at >= 0 && c) {        /* a caret was waiting for the reading */
@@ -1196,6 +1194,113 @@ static void hw_got_line(void *d, char **f, int n, int64_t now)
     } else if (!o->pause_at) {
         show_pending(o);
     }
+}
+
+static void hw_got_line(void *d, char **f, int n, int64_t now)
+{
+    struct osk *o = d;
+    const char *verb = f[0], *id = f[1];
+    if (!strcmp(verb, "stroke")) {
+        int i = n >= 4 && !strcmp(f[2], "ok") ? paper_find_id(&o->pp, id) : -1;
+        if (i >= 0) o->pp.s[i].num = atoi(f[3]);
+        return;
+    }
+    if (!strcmp(verb, "confirm")) {     /* a lesson kept: the note says so */
+        if (!o->confirm_id[0] || strcmp(id, o->confirm_id)) return;
+        o->confirm_id[0] = 0;
+        if (n >= 4 && !strcmp(f[2], "ok") && o->paper_up) {
+            snprintf(o->pp.note, sizeof o->pp.note, "%s", PAPER_NOTE_LEARNED);
+            o->paper_note_until = now + PAPER_NOTE_MS;
+            paper_draw(o);
+        }
+        return;
+    }
+    if (!strcmp(verb, "error")) {
+        if (n >= 3 && !strcmp(f[2], "unknown-session")) o->session = false;
+        if (o->want_read[0] && !strcmp(id, o->want_read)) {
+            o->want_read[0] = 0;
+            if (o->want_read_scores && n >= 3 && !strcmp(f[2], "bad-line") && !o->hw_noscores) {
+                /* a recognizer older than 1.16: no scores, so no rerank; asked again as before, once */
+                o->hw_noscores = true;
+                ask_read(o, now);
+            }
+        }
+        if (o->confirm_id[0] && !strcmp(id, o->confirm_id)) o->confirm_id[0] = 0;
+        return;
+    }
+    if (!strcmp(verb, "begin")) {
+        if (n >= 3 && strcmp(f[2], "ok")) o->session = false;   /* private: nothing kept */
+        return;
+    }
+    if (strcmp(verb, "read") || !o->want_read[0] || strcmp(id, o->want_read)) return;  /* drop, older */
+    o->want_read[0] = 0;
+    if (n >= 8 && !strcmp(f[2], "gesture")) { gesture(o, f, n, now); return; }
+    if (n < 4 || strcmp(f[2], "text")) {   /* empty, or not a reply of this version */
+        o->pp.ncand = 0;
+        o->read_fresh = true;
+        return;
+    }
+    int k = atoi(f[3]);
+    bool sc = o->want_read_scores;         /* the reply has CHAR per reading and a LANG at the end */
+    if (k < 0 || k > PC_RERANK_MAX || n != (sc ? 5 + 4 * k : 4 + 3 * k)) return;
+    if (o->pp.pending && o->pp.ns > o->pp.pending_n) {
+        /* writing on after the reading showed: that reading commits, the new ink is read alone */
+        char t[PAPER_TEXT_MAX];
+        snprintf(t, sizeof t, "%s", o->pending_text);
+        commit_reading(o, t, NULL, now);
+        memset(t, 0, sizeof t);
+        return;
+    }
+    /* the readings in the recognizer's order (a reading that is empty, too long or a
+     * repeat is left out); with scores, a finite ink score each, else no rerank */
+    int per = sc ? 4 : 3;
+    memset(&o->rl, 0, sizeof o->rl);
+    o->rl.scored = sc;
+    for (int i = 0; i < k && o->rl.n < PC_RERANK_MAX; i++) {
+        char *t = f[4 + per * i];
+        if (!hw_unesc(t) || !*t || strlen(t) >= PAPER_TEXT_MAX) continue;
+        bool dup = false;
+        for (int j = 0; j < o->rl.n; j++) dup |= !strcmp(o->rl.text[j], t);
+        if (dup) continue;
+        int j = o->rl.n++;
+        snprintf(o->rl.text[j], PAPER_TEXT_MAX, "%s", t);
+        if (sc) {
+            char *e;
+            o->rl.ink[j] = strtod(f[5 + per * i], &e);
+            if (e == f[5 + per * i] || *e || !isfinite(o->rl.ink[j])) o->rl.scored = false;
+            const char *cs = f[7 + per * i];
+            o->rl.chr[j] = strtod(cs, &e);
+            if (!strcmp(cs, "-") || e == cs || *e || !isfinite(o->rl.chr[j])) o->rl.chr[j] = NAN;
+        }
+    }
+    if (sc && strcmp(f[4 + 4 * k], "-") && hw_unesc(f[4 + 4 * k]) && strlen(f[4 + 4 * k]) < PC_LANG_MAX)
+        snprintf(o->rl.lang, sizeof o->rl.lang, "%s", f[4 + 4 * k]);
+    /* the order of the readings: the predictor's within RERANK_MS, else the recognizer's own */
+    if (o->rl.scored && o->rl.n >= 2 && rerank_possible(o)) {
+        char fld[160];
+        imf_field_name(&o->f, fld, sizeof fld);
+        size_t len;
+        const char *b = imf_before(&o->f, &len);
+        const char *tx[PC_RERANK_MAX];
+        for (int i = 0; i < o->rl.n; i++) tx[i] = o->rl.text[i];
+        if (pc_rerank(&o->pc, o->langs, fld, o->rl.lang, b, len, o->rl.n, tx, o->rl.ink, o->rl.chr, now)) {
+            o->rr_wait = true;
+            snprintf(o->rr_id, sizeof o->rr_id, "%s", o->pc.rr_want);
+            return;
+        }
+    }
+    apply_reading(o, NULL, now);
+}
+
+/* the predictor's answer: the order of the rl readings (NULL: none to use, the
+ * recognizer's order shows). Only the newest request, and only while nothing changed. */
+static void got_rerank(void *d, const char *id, int k, const int *order, int64_t now)
+{
+    struct osk *o = d;
+    if (!o->rr_wait || strcmp(id, o->rr_id)) return;
+    o->rr_wait = false;
+    o->rr_id[0] = 0;
+    apply_reading(o, k == o->rl.n ? order : NULL, now);
 }
 
 static void hw_stopped(void *d, bool crashed)
@@ -1228,6 +1333,9 @@ bool osk_paper_open(struct osk *o, int64_t now)
     paper_reset(o);
     o->paper_up = true;
     session(o, now);                    /* the recognizer starts now: the first reading is quick */
+    /* the predictor too (a hello only), so it is known to rerank when the first reading comes;
+     * the keyboard may not be shown at all (a pen tap opens the paper by itself) */
+    if (o->rerank && want_predictor(o)) pc_prepare(&o->pc, now);
     set_view(o, OSK_VIEW_PAPER);
     return true;
 }
@@ -1306,6 +1414,7 @@ void osk_pen_down_tilt(struct osk *o, double x, double y, double pressure, doubl
 {
     if (!o->paper_up || fixing(o) || o->pp.drawing) return;
     o->pause_at = 0;
+    rr_cancel(o);                       /* a stroke: the awaited order is for other ink */
     struct paper_stroke *st = paper_stroke_new(&o->pp);
     if (!st) return;
     if (o->pp.ns == 1) o->t0 = t;
@@ -1403,6 +1512,8 @@ static bool paper_backspace(struct osk *o, int64_t now)
             snprintf(o->pp.cand[0], sizeof o->pp.cand[0], "%s", o->pending_text);
             for (int i = 1; i < PAPER_CANDS; i++) memset(o->pp.cand[i], 0, sizeof o->pp.cand[i]);
             o->pp.ncand = 1;
+            rr_cancel(o);
+            memset(&o->rl, 0, sizeof o->rl);    /* the edited text is no reading of the recognizer's */
             o->want_read[0] = 0;        /* a reading still on its way is for the ink, not the edit */
             preedit(o, o->pending_text);
         }
@@ -1451,8 +1562,10 @@ bool osk_paper_tap(struct osk *o, int x, int y, int64_t now)
         if (o->pp.pending && it.cand >= 0 && it.cand < o->pp.ncand) {
             char t[PAPER_TEXT_MAX];
             snprintf(t, sizeof t, "%s", o->pp.cand[it.cand]);
-            /* an alternative picked: a lesson; the read text tapped: as it was read */
-            commit_reading(o, t, it.cand ? "picked" : NULL, now);
+            /* a reading other than the recognizer's own first picked: a lesson (the
+             * recognizer ranks it in its own list, whatever order the chips show);
+             * the recognizer's first tapped: as it was read */
+            commit_reading(o, t, pick_source(o, t), now);
             memset(t, 0, sizeof t);
         }
         break;
