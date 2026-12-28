@@ -140,6 +140,14 @@ struct kbd {
 	bool hold_fired;         /* the alternate was typed */
 	int64_t hold_offset;     /* compositor time - monotime() at the press */
 
+	/* glassine: a pressed key looks pressed for press_ms at least, also after it was
+	 * released: a slow screen would never show a quick tap. 0: until the release.
+	 * What is typed does not wait */
+	int press_ms;
+	int64_t press_drawn;     /* monotime() the last pressed look was drawn */
+	struct { struct key *k; int64_t until; } linger[8];   /* released, still drawn pressed */
+	int nlinger;
+
 	/* glassine: the input method (osk.h; NULL: plain keys only) and its strip, a row of
 	 * strip_h px above the keys; the keys the field asks for (keys_kind) and the layer to
 	 * go back to from a keypad; the layout whose language the predictor gets */
@@ -194,6 +202,8 @@ int64_t monotime();
 /* glassine: long press; main.c owns the timer (a timerfd, -1: none) */
 extern int kbd_hold_timer_fd;
 void kbd_hold_fire(struct kbd *kb);
+int64_t kbd_linger_deadline(struct kbd *kb);   /* monotime(), -1: none */
+void kbd_linger_tick(struct kbd *kb, int64_t now);
 /* glassine: the input method's side of the keys */
 void kbd_draw_strip(struct kbd *kb);
 void kbd_set_keys(struct kbd *kb, enum osk_keys kind);

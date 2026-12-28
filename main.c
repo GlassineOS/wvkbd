@@ -1373,6 +1373,7 @@ usage(char *argv0)
     fprintf(stderr, "  --fn [font] - Set font (e.g: DejaVu Sans 20)\n");
     fprintf(stderr, "  --hidden    - Start hidden (send SIGUSR2 to show)\n");
     fprintf(stderr, "  --hold [ms]            - Long press: a held key types its alternate after ms (default 400, 0: off)\n");
+    fprintf(stderr, "  --press-ms [ms]        - A tapped key looks pressed for ms at least, for slow screens (default 0: until its release)\n");
     fprintf(stderr, "  --no-popup             - Disable the key-press popup\n");
     fprintf(stderr, "  --no-highlight         - Don't highlight a key while pressed\n");
     fprintf(stderr, "  --no-feedback          - Disable all key-press feedback "
@@ -1872,6 +1873,14 @@ main(int argc, char **argv)
             }
             keyboard.hold_ms = atoi(argv[++i]);
             if (keyboard.hold_ms < 0) keyboard.hold_ms = 0;
+        } else if (!strcmp(argv[i], "--press-ms")) {
+            if (i >= argc - 1) {
+                usage(argv[0]);
+                exit(1);
+            }
+            keyboard.press_ms = atoi(argv[++i]);
+            if (keyboard.press_ms < 0) keyboard.press_ms = 0;
+            if (keyboard.press_ms > 2000) keyboard.press_ms = 2000;
         } else if ((!strcmp(argv[i], "-no-popup")) ||
                    (!strcmp(argv[i], "--no-popup"))) {
             keyboard.show_popup = false;
@@ -2162,6 +2171,8 @@ main(int argc, char **argv)
         int nosk = osk_poll_fds(&osk, fds + OSK_FD);
         int64_t now = monotime(), dl = osk_next_deadline(&osk);
         if (im_retry_at >= 0 && (dl < 0 || im_retry_at < dl)) dl = im_retry_at;
+        int64_t key_at = kbd_linger_deadline(&keyboard);   /* glassine: --press-ms */
+        if (key_at >= 0 && (dl < 0 || key_at < dl)) dl = key_at;
         int wait = dl < 0 ? -1 : dl <= now ? 0 : (int)(dl - now);
         for (int f = 0; f < OSK_FD; f++) fds[f].revents = 0;
         poll(fds, OSK_FD + nosk, wait);
@@ -2170,6 +2181,7 @@ main(int argc, char **argv)
         osk_tick(&osk, now);
         if (im_retry_at >= 0 && now >= im_retry_at) im_bind();
         reap_helpers();
+        kbd_linger_tick(&keyboard, now);
 
         if (fds[WAYLAND_FD].revents & POLLIN)
             wl_display_dispatch(display);
