@@ -26,6 +26,64 @@
 int kbd_hold_timer_fd = -1;
 static bool hold_skip_press_draw;   /* the held key is drawn pressed already */
 
+/* glassine: the pressed look after the release (struct kbd, press_ms) */
+static void
+linger_drop(struct kbd *kb, int i)
+{
+    kb->linger[i] = kb->linger[--kb->nlinger];
+}
+
+static void
+linger_forget(struct kbd *kb, struct key *k)
+{
+    for (int i = 0; i < kb->nlinger; i++)
+        if (kb->linger[i].k == k) { linger_drop(kb, i); return; }
+}
+
+/* k is released: its look now or, while press_ms runs, later; again: the layout was
+ * drawn anew, without the pressed look */
+static void
+kbd_unpress_look(struct kbd *kb, struct key *k, bool again)
+{
+    int64_t until = kb->press_drawn + kb->press_ms;
+    if (kb->press_ms <= 0 || !kb->show_highlight || until <= monotime()) {
+        if (!again) kbd_draw_key(kb, k, Unpress);
+        return;
+    }
+    if (again) {
+        int64_t was = kb->press_drawn;
+        kbd_draw_key(kb, k, Press);
+        kb->press_drawn = was;
+    }
+    if (kb->nlinger == (int)(sizeof kb->linger / sizeof *kb->linger)) {
+        struct key *first = kb->linger[0].k;
+        linger_drop(kb, 0);
+        kbd_draw_key(kb, first, Unpress);
+    }
+    kb->linger[kb->nlinger].k = k;
+    kb->linger[kb->nlinger++].until = until;
+}
+
+int64_t
+kbd_linger_deadline(struct kbd *kb)
+{
+    int64_t at = -1;
+    for (int i = 0; i < kb->nlinger; i++)
+        if (at < 0 || kb->linger[i].until < at) at = kb->linger[i].until;
+    return at;
+}
+
+void
+kbd_linger_tick(struct kbd *kb, int64_t now)
+{
+    for (int i = kb->nlinger - 1; i >= 0; i--)
+        if (kb->linger[i].until <= now) {
+            struct key *k = kb->linger[i].k;
+            linger_drop(kb, i);
+            kbd_draw_key(kb, k, Unpress);
+        }
+}
+
 static void
 hold_arm(int ms)
 {
@@ -461,7 +519,7 @@ kbd_unpress_key(struct kbd *kb, uint32_t time)
         hold_disarm();
         if (kb->hold_fired) {
             kb->hold_fired = false;
-            kbd_draw_key(kb, k, Unpress);
+            kbd_unpress_look(kb, k, false);
             return;
         }
         hold_skip_press_draw = true;
@@ -532,8 +590,9 @@ kbd_unpress_key(struct kbd *kb, uint32_t time)
             kbd_switch_layout(kb, kb->last_abc_layout, kb->last_abc_index);
         } else if (unlatch_shift||unlatch_ctrl||unlatch_alt||unlatch_super||unlatch_altgr||unlatch_tab) {
             kbd_draw_layout(kb);
+            kbd_unpress_look(kb, kb->last_press, true);
         } else {
-            kbd_draw_key(kb, kb->last_press, Unpress);
+            kbd_unpress_look(kb, kb->last_press, false);
         }
 
         kb->last_press = NULL;
@@ -900,6 +959,10 @@ kbd_draw_key(struct kbd *kb, struct key *k, enum key_draw_type type)
                 label);
     struct clr_scheme *scheme = &kb->schemes[k->scheme];
     if (hold_skip_press_draw && type == Press && k == kb->last_press) return;
+    if (type == Press) {
+        kb->press_drawn = monotime();
+        linger_forget(kb, k);
+    }
     if (!kb->surf->back_buffer || !kb->surf->back_buffer->cairo) return;   /* glassine: not shown yet */
 
     switch (type) {
@@ -968,6 +1031,13 @@ kbd_draw_layout(struct kbd *kb)
     if (!d->back_buffer || !d->back_buffer->cairo) return;   /* glassine: not shown yet */
     if (kb->debug)
         fprintf(stderr, "Draw layout\n");
+    /* glassine: every key is drawn anew; one that still has to look pressed does, if it
+     * is on this layer. A latched modifier's look is no new press */
+    const int64_t pressed_at = kb->press_drawn;
+    const int was = kb->nlinger;
+    struct { struct key *k; int64_t until; } old[sizeof kb->linger / sizeof *kb->linger];
+    for (int i = 0; i < was; i++) { old[i].k = kb->linger[i].k; old[i].until = kb->linger[i].until; }
+    kb->nlinger = 0;
 
     /* glassine: the keys' area only; the strip above them is drawn on its own */
     uint32_t y0 = kb->strip_h < kb->h ? kb->strip_h : 0;
@@ -987,10 +1057,17 @@ kbd_draw_layout(struct kbd *kb)
             (next_key->type == Compose && kb->compose)) {
             kbd_draw_key(kb, next_key, Press);
         } else {
-            kbd_draw_key(kb, next_key, None);
+            int i = 0;
+            while (i < was && old[i].k != next_key) i++;
+            kbd_draw_key(kb, next_key, i < was ? Press : None);
+            if (i < was) {
+                kb->linger[kb->nlinger].k = next_key;
+                kb->linger[kb->nlinger++].until = old[i].until;
+            }
         }
         next_key++;
     }
+    kb->press_drawn = pressed_at;
 }
 
 static void variants_resize(struct kbd *kb);

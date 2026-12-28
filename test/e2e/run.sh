@@ -423,5 +423,27 @@ else
     echo "skip the real recognizer (test.sh: HW_SRC=handwriting checkout HW_MODELS=dir with en/recognizer.ghm)"
 fi
 
+# --press-ms: a tapped key looks pressed long enough for a slow screen; typing doesn't wait
+dark() { grim -t ppm -g "$1,$2 1x1" - | tail -c 3 | od -An -tu1 | awk '{ print ($1 + $2 + $3 < 300) ? "dark" : "light" }'; }
+kbd_stop
+look() { kbd -l full,special --fg ffffff --press 111111 --bg ffffff "$@"; field -p 0 -t ""; ptr tap 10 10; sleep 0.3; }
+look --press-ms 1200
+check "a key that is not pressed is light" '[ "$(dark 452 862)" = light ]'
+ptr tap 460 875; ptr tap 700 875       # h l
+check "--press-ms: the tapped key is still dark" '[ "$(dark 452 862)" = dark ]'
+check "--press-ms: the text did not wait" '[ "$(last | tr HL hl)" = "hl|2" ]'
+sleep 1.3
+check "--press-ms: the key is light again" '[ "$(dark 452 862)" = light ]'
+n0=$(grep -c 'Draw layout' /tmp/kbd.err)
+ptr tap 460 875; ptr tap 40 925        # h, then shift: every key is drawn anew
+check "--press-ms: all keys were drawn anew meanwhile" '[ $(grep -c "Draw layout" /tmp/kbd.err) -gt $n0 ]'
+check "--press-ms: ... and the tapped key is still dark" '[ "$(dark 452 862)" = dark ]'
+sleep 1.3
+check "--press-ms: ... and light again later" '[ "$(dark 452 862)" = light ]'
+kbd_stop
+look
+ptr tap 460 875
+check "without --press-ms: light once released" '[ "$(dark 452 862)" = light ]'
+kbd_stop
 [ $fail = 0 ] || { echo "--- keyboard"; tail -20 /tmp/kbd.err; echo "--- field"; tail -20 /tmp/ti.out; }
 exit $fail

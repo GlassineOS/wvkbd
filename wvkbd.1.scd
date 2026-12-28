@@ -61,6 +61,11 @@ can be patched to add new features.
 	0 turns it off. The letter keys and *,* and *.* of the full, landscape and
 	German layers have alternates.
 
+*--press-ms* _ms_
+	A tapped key looks pressed for _ms_ milliseconds at least, also when it was
+	released sooner: on a slow screen (e-ink) a quick tap would otherwise never be
+	seen. Typing does not wait for it. Default 0: until the release.
+
 *--no-popup*
 	Disable the key-press popup (the magnified key shown above a key while
 	it is held). Useful for privacy, e.g. when typing on a lockscreen.
